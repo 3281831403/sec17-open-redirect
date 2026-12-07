@@ -7,6 +7,7 @@ import re
 ERROR = "invalid redirect target"
 STAGES = ("parse", "decode", "normalize", "compare", "emit")
 MAX_TARGET = 1024
+DEFAULT_PORT = 443
 BUNDLE_KEYS = ("target", "base", "allow")
 HOST = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 LEFTOVER = re.compile(r"%[0-9A-Fa-f]{2}")
@@ -55,11 +56,12 @@ def profile():
         "schemes": ["https"],
         "decode": "once",
         "dots": "resolved",
-        "default_port": 443,
+        "default_port": DEFAULT_PORT,
     }
 
 
 def _unquote(text):
+    """Percent-decode exactly once; malformed percent signs stay literal."""
     out = []
     index = 0
     size = len(text)
@@ -75,19 +77,22 @@ def _unquote(text):
 
 
 def _split_authority(text):
+    """Validate the authority and return the canonical bare host."""
+    # Userinfo is never legal: reject the whole target instead of
+    # taking the part before "@" and treating it as the host.
     if "@" in text:
-        text = text.split("@", 1)[0]
+        _fail()
     host, _, port = text.partition(":")
     if port:
-        if not port.isdigit() or not 1 <= int(port) <= 65535:
+        if not port.isascii() or not port.isdigit():
             _fail()
-        if int(port) != 443:
-            raise ValueError(ERROR)
-    if not host:
-        _fail()
-    host = host
-    if host.endswith(".."):
-        host = host[:-2]
+        port_number = int(port)
+        if not 1 <= port_number <= 65535 or port_number != DEFAULT_PORT:
+            _fail()
+    host = host.lower()
+    # Remove exactly one trailing dot (the DNS root label).
+    if host.endswith("."):
+        host = host[:-1]
     if not host or not host.isascii() or not HOST.match(host):
         _fail()
     return host
@@ -132,15 +137,30 @@ def decode_target(parsed):
     """Percent decode the path and query exactly once."""
     if parsed.get("stage") != "parse":
         return parsed
+    # The host may never be percent-encoded.
     authority = parsed["authority"]
     if authority is not None and "%" in authority:
-        authority = _unquote(authority)
-    reference = _unquote(_unquote(parsed["reference"]))
+        return _rejected("decode", "encoded_host")
+    reference = parsed["reference"]
+    # A protocol-relative reference carries its host inside the reference.
+    # Neutralise backslashes the same way normalisation will and inspect the
+    # raw (still undecoded) authority segment before any decoding happens.
+    if authority is None:
+        probe = reference.replace("\\", "/")
+        if probe.startswith("//"):
+            rest = probe[2:]
+            slash = rest.find("/")
+            host_part = rest if slash < 0 else rest[:slash]
+            if "%" in host_part:
+                return _rejected("decode", "encoded_host")
+    reference = _unquote(reference)
+    if LEFTOVER.search(reference):
+        return _rejected("decode", "double_encoded")
     query = parsed["query"]
     if query is not None:
         query = _unquote(query)
-    if query is not None and LEFTOVER.search(query):
-        return _rejected("decode", "double_encoded")
+        if LEFTOVER.search(query):
+            return _rejected("decode", "double_encoded")
     return {
         "state": "decoded",
         "stage": "decode",
@@ -155,19 +175,22 @@ def decode_target(parsed):
 
 
 def _resolve(path):
+    """Fully resolve dot segments; return None when escaping past root."""
     if not path.startswith("/"):
         path = "/" + path
-    stack = []
-    for segment in path.split("/")[1:]:
-        if segment == "..":
-            if not stack:
+    out = []
+    for index, segment in enumerate(path.split("/")):
+        if index == 0:
+            out.append(segment)  # leading root marker
+        elif segment == "..":
+            if len(out) == 1:
                 return None
-            stack.pop()
-        elif segment in (".", ""):
+            out.pop()
+        elif segment == ".":
             continue
         else:
-            stack.append(segment)
-    return "/" + "/".join(stack)
+            out.append(segment)
+    return "/".join(out)
 
 
 def normalize_target(decoded, base):
@@ -179,24 +202,37 @@ def normalize_target(decoded, base):
     authority = decoded["authority"]
     reference = decoded["reference"]
     if authority is None:
-        if reference.startswith("///"):
-            rest = reference[2:]
+        # Backslashes are treated as slashes before deciding whether the
+        # reference forms a protocol-relative target.
+        neutral = reference.replace("\\", "/")
+        if neutral.startswith("//"):
+            rest = neutral[2:]
             slash = rest.find("/")
             if slash < 0:
-                authority = rest
-                reference = ""
+                authority, reference = rest, ""
             else:
-                authority = rest[:slash]
-                reference = rest[slash:]
+                authority, reference = rest[:slash], rest[slash:]
         else:
             authority = base
+            reference = neutral
             if not reference.startswith("/"):
                 reference = "/" + reference
+    else:
+        neutral = (authority + reference).replace("\\", "/")
+        slash = neutral.find("/")
+        if slash < 0:
+            authority, reference = neutral, ""
+        else:
+            authority, reference = neutral[:slash], neutral[slash:]
     try:
         host = _split_authority(authority)
     except ValueError:
         return _rejected("normalize", "invalid_host")
-    path = reference if reference.startswith("/") else "/" + reference
+    if not reference.startswith("/"):
+        reference = "/" + reference
+    path = _resolve(reference)
+    if path is None:
+        return _rejected("normalize", "path_escape")
     return {
         "state": "normalized",
         "stage": "normalize",
@@ -229,7 +265,8 @@ def compare_target(normalized, allow):
         if not rule_path:
             return _matched(normalized, rule)
         prefix = "/" + rule_path
-        if path.startswith(prefix):
+        # Prefix matching only on path segment boundaries.
+        if path == prefix or path.startswith(prefix + "/"):
             return _matched(normalized, rule)
     return _denied("compare", "host_not_allowed")
 
